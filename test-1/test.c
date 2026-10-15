@@ -1,6 +1,6 @@
 #include <stdio.h>
 
 int main() {
-    printf(" s 66World!\n");
+    printf(" World!\n");
     return 0;
 }
