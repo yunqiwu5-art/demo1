@@ -50,11 +50,15 @@ jobs:
           dart analyze lib/src/douyin_site.dart test/douyin_room_fallback_test.dart
           dart test test/douyin_room_fallback_test.dart
 
-      - name: Build iOS release
+      - name: Verify follow page
         working-directory: source/simple_live_app
         run: |
           flutter pub get
-          flutter build ios --release --no-codesign
+          flutter test test/follow_user_refresh_test.dart
+
+      - name: Build iOS release
+        working-directory: source/simple_live_app
+        run: flutter build ios --release --no-codesign --no-pub
 
       - name: Verify and package IPA
         working-directory: source/simple_live_app/build/ios/iphoneos
