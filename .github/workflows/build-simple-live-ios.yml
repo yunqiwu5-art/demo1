@@ -61,7 +61,7 @@ jobs:
         run: |
           version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Runner.app/Info.plist)
           test "$version" = '1.11.7'
-          lipo -verify_arch arm64 Runner.app/Runner
+          lipo Runner.app/Runner -verify_arch arm64
           mkdir -p Payload
           cp -R Runner.app Payload/
           zip -qry Simple-Live-1.11.7-Douyin-Fix-unsigned.ipa Payload
