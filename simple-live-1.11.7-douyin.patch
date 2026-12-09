@@ -1,5 +1,228 @@
+diff --git a/simple_live_app/lib/modules/live_room/live_room_controller.dart b/simple_live_app/lib/modules/live_room/live_room_controller.dart
+index bf689b5..7a415bb 100644
+--- a/simple_live_app/lib/modules/live_room/live_room_controller.dart
++++ b/simple_live_app/lib/modules/live_room/live_room_controller.dart
+@@ -101,7 +101,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 
+   /// 直播间加载失败
+   var loadError = false.obs;
+-  Error? error;
++  Object? error;
++  StackTrace? errorStackTrace;
+ 
+   // 开播时长状态变量
+   var liveDuration = "00:00:00".obs;
+@@ -180,7 +181,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+     superChats.clear();
+     liveDanmaku.stop();
+ 
+-    loadData();
++    loadData(refresh: true);
+   }
+ 
+   /// 聊天栏始终滚动到底部
+@@ -278,14 +279,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+   }
+ 
+   /// 加载直播间信息
+-  void loadData() async {
++  void loadData({bool refresh = false}) async {
+     try {
+       SmartDialog.showLoading(msg: "");
+       loadError.value = false;
+       error = null;
++      errorStackTrace = null;
+       update();
+       addSysMsg("正在读取直播间信息");
+-      detail.value = await site.liveSite.getRoomDetail(roomId: roomId);
++      final liveSite = site.liveSite;
++      detail.value = liveSite is DouyinSite
++          ? await liveSite.getRoomDetail(roomId: roomId, refresh: refresh)
++          : await liveSite.getRoomDetail(roomId: roomId);
+ 
+       if (site.id == Constant.kDouyin) {
+         // 1.6.0之前收藏的WebRid
+@@ -331,11 +336,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+       initDanmau();
+       liveDanmaku.start(detail.value?.danmakuData);
+       startLiveDurationTimer(); // 启动开播时长定时器
+-    } catch (e) {
++    } catch (e, stackTrace) {
+       Log.logPrint(e);
+-      //SmartDialog.showToast(e.toString());
++      error = e;
++      errorStackTrace = stackTrace;
+       loadError.value = true;
+-      error = e as Error;
+     } finally {
+       SmartDialog.dismiss(status: SmartStatus.loading);
+     }
+@@ -999,7 +1004,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
+ 错误信息：
+ ${error?.toString()}
+ ----------------
+-${error?.stackTrace}''');
++${errorStackTrace ?? error?.toString() ?? "无错误堆栈"}''');
+     SmartDialog.showToast("已复制错误信息");
+   }
+ 
+diff --git a/simple_live_app/lib/services/follow_service.dart b/simple_live_app/lib/services/follow_service.dart
+index fa22ba8..7822d09 100644
+--- a/simple_live_app/lib/services/follow_service.dart
++++ b/simple_live_app/lib/services/follow_service.dart
+@@ -17,6 +17,7 @@ import 'package:simple_live_app/app/utils.dart';
+ import 'package:simple_live_app/models/db/follow_user.dart';
+ import 'package:simple_live_app/models/db/follow_user_tag.dart';
+ import 'package:simple_live_app/services/db_service.dart';
++import 'package:simple_live_core/simple_live_core.dart';
+ 
+ class FollowService extends GetxService {
+   StreamSubscription<dynamic>? subscription;
+@@ -138,16 +139,19 @@ class FollowService extends GetxService {
+   }
+ 
+   Future<void> loadData({bool updateStatus = true}) async {
++    if (updateStatus && updating.value) {
++      return;
++    }
+     var list = DBService.instance.getFollowList();
+     getAllTagList();
+     if (list.isEmpty) {
+-      updating.value = false;
+       followList.assignAll(list);
++      filterData();
+       return;
+     }
+     followList.assignAll(list);
+     if (updateStatus) {
+-      startUpdateStatus();
++      await startUpdateStatus();
+     }
+   }
+ 
+@@ -189,7 +193,7 @@ class FollowService extends GetxService {
+     return result;
+   }
+ 
+-  void startUpdateStatus() async {
++  Future<void> startUpdateStatus() async {
+     updatedCount = 0;
+     updating.value = true;
+ 
+@@ -200,51 +204,66 @@ class FollowService extends GetxService {
+     // 按平台交错排列，避免单一平台阻塞
+     var interleavedList = interleaveByPlatform(followList);
+ 
+-    // 创建任务队列
+-    var taskQueue = Queue<FollowUser>.from(interleavedList);
++    final douyinQueue = Queue<FollowUser>.from(
++      concurrency > 1
++          ? interleavedList.where((item) => item.siteId == Constant.kDouyin)
++          : const <FollowUser>[],
++    );
++    final hasDouyinQueue = douyinQueue.isNotEmpty;
++    final taskQueue = Queue<FollowUser>.from(
++      hasDouyinQueue
++          ? interleavedList.where((item) => item.siteId != Constant.kDouyin)
++          : interleavedList,
++    );
+ 
+     // 工作函数 - 持续从队列中取任务执行
+-    Future<void> worker(int workerId) async {
+-      while (taskQueue.isNotEmpty) {
+-        var item = taskQueue.removeFirst();
++    Future<void> worker(Queue<FollowUser> queue) async {
++      while (queue.isNotEmpty) {
++        var item = queue.removeFirst();
+         await updateLiveStatus(item);
+       }
+     }
+ 
+     // 启动固定数量的并发 worker
+-    var workers = <Future>[];
+-    for (var i = 0; i < concurrency; i++) {
+-      workers.add(worker(i));
++    try {
++      await Future.wait([
++        if (hasDouyinQueue) worker(douyinQueue),
++        for (var i = hasDouyinQueue ? 1 : 0; i < concurrency; i++)
++          worker(taskQueue),
++      ]);
++    } finally {
++      filterData();
++      updating.value = false;
+     }
+ 
+-    await Future.wait(workers);
+-
+     Log.logPrint("关注状态更新完成");
+   }
+ 
+-  Future updateLiveStatus(FollowUser item) async {
++  Future<void> updateLiveStatus(FollowUser item) async {
+     try {
+-      var site = Sites.allSites[item.siteId]!;
++      final site = Sites.allSites[item.siteId]!.liveSite;
++      if (site is DouyinSite) {
++        final detail = await site.getRoomDetail(roomId: item.roomId, refresh: true);
++        item.liveStatus.value = detail.status ? 2 : 1;
++        item.liveStartTime = detail.status ? detail.showTime : null;
++        return;
++      }
+       // 先只查状态
+-      var isLiving = await site.liveSite.getLiveStatus(roomId: item.roomId);
++      var isLiving = await site.getLiveStatus(roomId: item.roomId);
+       item.liveStatus.value = isLiving ? 2 : 1;
+       if (item.liveStatus.value == 2) {
+         // 只有正在直播时才查详细信息
+-        var detail = await site.liveSite.getRoomDetail(roomId: item.roomId);
++        var detail = await site.getRoomDetail(roomId: item.roomId);
+         item.liveStartTime = detail.showTime;
+       } else {
+         item.liveStartTime = null;
+       }
+     } catch (e) {
+       Log.logPrint(e);
+-      item.liveStatus.value = 0;
++      item.liveStatus.value = item.siteId == Constant.kDouyin ? -1 : 0;
+       item.liveStartTime = null;
+     } finally {
+       updatedCount++;
+-      if (updatedCount >= followList.length) {
+-        filterData();
+-        updating.value = false;
+-      }
+     }
+   }
+ 
+diff --git a/simple_live_app/lib/widgets/follow_user_item.dart b/simple_live_app/lib/widgets/follow_user_item.dart
+index 57ff392..8ee0916 100644
+--- a/simple_live_app/lib/widgets/follow_user_item.dart
++++ b/simple_live_app/lib/widgets/follow_user_item.dart
+@@ -139,7 +139,9 @@ class FollowUserItem extends StatelessWidget {
+   }
+ 
+   String getStatus(int status) {
+-    if (status == 0) {
++    if (status == -1) {
++      return "状态待确认";
++    } else if (status == 0) {
+       return "读取中";
+     } else if (status == 1) {
+       return "未开播";
+diff --git a/simple_live_app/pubspec.yaml b/simple_live_app/pubspec.yaml
+index 730290b..c19ba52 100644
+--- a/simple_live_app/pubspec.yaml
++++ b/simple_live_app/pubspec.yaml
+@@ -1,5 +1,5 @@
+ name: simple_live_app
+-version: 1.11.7+11107
++version: 1.11.7+11108
+ publish_to: none
+ description: "Simple Live APP"
+ environment:
 diff --git a/simple_live_core/lib/src/douyin_site.dart b/simple_live_core/lib/src/douyin_site.dart
-index 9c1fc82..dd76991 100644
+index 9c1fc82..337f5a4 100644
 --- a/simple_live_core/lib/src/douyin_site.dart
 +++ b/simple_live_core/lib/src/douyin_site.dart
 @@ -3,6 +3,7 @@ import 'dart:math';
@@ -10,29 +233,214 @@ index 9c1fc82..dd76991 100644
  import 'package:simple_live_core/src/common/http_client.dart';
  import 'package:simple_live_core/src/scripts/douyin_sign.dart';
  
-@@ -325,7 +326,16 @@ class DouyinSite implements LiveSite {
+@@ -32,6 +33,11 @@ class DouyinSite implements LiveSite {
+   /// 用户设置的 cookie
+   String cookie = "";
+ 
++  final _recentRooms =
++      <String, ({LiveRoomDetail detail, DateTime time, String cookie})>{};
++  final _pendingRooms =
++      <String, ({String cookie, Future<LiveRoomDetail> result})>{};
++
+   void _logDebug(String msg) {
+     // 同时使用 print 和 CoreLog 确保日志输出
+     print("[Douyin] $msg");
+@@ -236,19 +242,53 @@ class DouyinSite implements LiveSite {
+   }
+ 
+   @override
+-  Future<LiveRoomDetail> getRoomDetail({required String roomId}) async {
++  Future<LiveRoomDetail> getRoomDetail({
++    required String roomId,
++    bool refresh = false,
++  }) async {
++    final session = cookie;
++    final pending = _pendingRooms[roomId];
++    if (pending != null && pending.cookie == session) {
++      return pending.result;
++    }
++    final recent = _recentRooms[roomId];
++    if (!refresh &&
++        recent != null &&
++        recent.cookie == session &&
++        DateTime.now().difference(recent.time) < const Duration(seconds: 30)) {
++      return recent.detail;
++    }
+     // 有两种roomId，一种是webRid，一种是roomId
+     // roomId是一次性的，用户每次重新开播都会生成一个新的roomId
+     // roomId一般长度为19位，例如：7376429659866598196
+     // webRid是固定的，用户每次开播都是同一个webRid
+     // webRid一般长度为11-12位，例如：416144012050
+     // 这里简单进行判断，如果roomId长度小于15，则认为是webRid
+-    if (roomId.length <= 16) {
+-      var webRid = roomId;
+-      return await getRoomDetailByWebRid(webRid);
++    final result = roomId.length <= 16
++        ? getRoomDetailByWebRid(roomId)
++        : getRoomDetailByRoomId(roomId);
++    _pendingRooms[roomId] = (cookie: session, result: result);
++    try {
++      final detail = await result;
++      if (cookie == session) {
++        _recentRooms.remove(roomId);
++        if (detail.status && _playQualities(detail).isNotEmpty) {
++          if (_recentRooms.length >= 32) {
++            _recentRooms.remove(_recentRooms.keys.first);
++          }
++          _recentRooms[roomId] = (
++            detail: detail,
++            time: DateTime.now(),
++            cookie: session,
++          );
++        }
++      }
++      return detail;
++    } finally {
++      if (identical(_pendingRooms[roomId]?.result, result)) {
++        _pendingRooms.remove(roomId);
++      }
+     }
+-
+-    return await getRoomDetailByRoomId(roomId);
+   }
+ 
+   /// 通过roomId获取直播间信息
+@@ -269,7 +309,7 @@ class DouyinSite implements LiveSite {
+     var room = roomData["data"]["room"];
+     var owner = room["owner"];
+ 
+-    var status = asT<int?>(room["status"]) ?? 0;
++    var status = _readRoomStatus(room);
+ 
+     // roomId是一次性的，用户每次重新开播都会生成一个新的roomId
+     // 所以如果roomId对应的直播间状态不是直播中，就通过webRid获取直播间信息
+@@ -310,12 +350,56 @@ class DouyinSite implements LiveSite {
+   /// - 返回直播间信息
+   Future<LiveRoomDetail> getRoomDetailByWebRid(String webRid) async {
+     try {
+-      var result = await _getRoomDetailByWebRidApi(webRid);
+-      return result;
++      return await _loadWebRoom(webRid);
++    } on CoreError catch (error) {
++      if (!const ["发送GET请求失败", "抖音直播间页面返回为空"].contains(error.message) &&
++          !const [408, 500, 502, 503, 504].contains(error.statusCode)) {
++        rethrow;
++      }
++    }
++    await Future<void>.delayed(const Duration(milliseconds: 500));
++    return _loadWebRoom(webRid);
++  }
++
++  Future<LiveRoomDetail> _loadWebRoom(String webRid) async {
++    LiveRoomDetail? apiDetail;
++    try {
++      apiDetail = await _getRoomDetailByWebRidApi(webRid);
++      if (!apiDetail.status || _playQualities(apiDetail).isNotEmpty) {
++        return apiDetail;
++      }
+     } catch (e) {
++      if (e is CoreError && _isRequestRestricted(e.statusCode)) {
++        rethrow;
++      }
+       CoreLog.error(e);
+     }
+-    return await _getRoomDetailByWebRidHtml(webRid);
++    try {
++      final detail = await _getRoomDetailByWebRidHtml(webRid);
++      if (apiDetail != null && !detail.status) {
++        return apiDetail;
++      }
++      return detail;
++    } catch (e) {
++      if (apiDetail != null &&
++          !(e is CoreError && _isRequestRestricted(e.statusCode))) {
++        CoreLog.error(e);
++        return apiDetail;
++      }
++      rethrow;
++    }
++  }
++
++  bool _isRequestRestricted(int? code) =>
++      const [401, 403, 429, 444].contains(code);
++
++  int _readRoomStatus(Map room) {
++    final value = room["status"] ?? room["live_status"] ?? room["room_status"];
++    final status = int.tryParse(value?.toString() ?? "");
++    if (status == null || status < 2 || status > 4) {
++      throw CoreError("抖音暂未返回明确的开播状态");
++    }
++    return status;
+   }
+ 
+   /// 通过WebRid访问直播间API，从API中获取直播间信息
+@@ -325,46 +409,20 @@ class DouyinSite implements LiveSite {
      // 读取房间信息
      var data = await _getRoomDataByApi(webRid);
  
 -    var roomData = data["data"][0];
+-    var userData = data["user"];
+-    var roomId = roomData["id_str"].toString();
+-
+-    // 读取用户唯一ID，用于弹幕连接
+-    // 似乎这个参数不是必须的，先随机生成一个
+-    //var userUniqueId = await _getUserUniqueId(webRid);
+-    var userUniqueId = generateRandomNumber(12).toString();
+-
+-    var owner = roomData["owner"];
+-
+-    var roomStatus = (asT<int?>(roomData["status"]) ?? 0) == 2;
 +    final rooms = data["data"];
-+    if (rooms is! List || rooms.isEmpty) {
-+      final anchor = asT<Map?>(data["user"]);
++    final room = rooms is List && rooms.isNotEmpty ? rooms.first : null;
++    final anchor = asT<Map?>(data["user"]);
++    final hasRoom = room is Map && room.isNotEmpty;
++    if (!hasRoom ||
++        (data["enter_mode"].toString() == "1" &&
++            room["status"].toString() != "2")) {
 +      if (data["enter_mode"].toString() == "1" && anchor != null) {
 +        return _getRoomDetailByAnchor(webRid, anchor);
 +      }
 +      throw CoreError("抖音直播间数据为空");
 +    }
-+
-+    var roomData = rooms.first;
-     var userData = data["user"];
-     var roomId = roomData["id_str"].toString();
  
-@@ -372,13 +382,21 @@ class DouyinSite implements LiveSite {
+-    // 主要是为了获取cookie,用于弹幕websocket连接
+-    var headers = await getRequestHeaders();
+-    return LiveRoomDetail(
+-      roomId: webRid,
+-      title: roomData["title"].toString(),
+-      cover: roomStatus ? roomData["cover"]["url_list"][0].toString() : "",
+-      userName: roomStatus
+-          ? owner["nickname"].toString()
+-          : userData["nickname"].toString(),
+-      userAvatar: roomStatus
+-          ? owner["avatar_thumb"]["url_list"][0].toString()
+-          : userData["avatar_thumb"]["url_list"][0].toString(),
+-      online: roomStatus
+-          ? asT<int?>(roomData["room_view_stats"]["display_value"]) ?? 0
+-          : 0,
+-      status: roomStatus,
+-      url: "https://live.douyin.com/$webRid",
+-      introduction: owner?["signature"]?.toString() ?? "",
+-      notice: "",
+-      danmakuData: DouyinDanmakuArgs(
+-        webRid: webRid,
+-        roomId: roomId,
+-        userId: userUniqueId,
+-        cookie: headers["cookie"],
+-      ),
+-      data: roomStatus ? roomData["stream_url"] : {},
+-    );
++    return _buildWebRoomDetail(webRid, room, anchor);
+   }
+ 
+   /// 通过WebRid访问直播间网页，从网页HTML中获取直播间信息
+@@ -372,45 +430,104 @@ class DouyinSite implements LiveSite {
    /// - 返回直播间信息
    Future<LiveRoomDetail> _getRoomDetailByWebRidHtml(String webRid) async {
      var roomData = await _getRoomDataByHtml(webRid);
 -    var roomId = roomData["roomStore"]["roomInfo"]["room"]["id_str"].toString();
+-    var userUniqueId = roomData["userStore"]["odin"]["user_unique_id"]
+-        .toString();
 +    final roomInfo = roomData["roomStore"]?["roomInfo"];
 +    final room = roomInfo?["room"];
 +    final anchor = asT<Map?>(roomInfo?["anchor"]);
@@ -42,34 +450,22 @@ index 9c1fc82..dd76991 100644
 +      }
 +      throw CoreError("抖音直播间数据为空");
 +    }
-+
-+    var roomId = room["id_str"].toString();
-     var userUniqueId = roomData["userStore"]["odin"]["user_unique_id"]
-         .toString();
  
 -    var room = roomData["roomStore"]["roomInfo"]["room"];
-     var owner = room["owner"];
+-    var owner = room["owner"];
 -    var anchor = roomData["roomStore"]["roomInfo"]["anchor"];
-     var roomStatus = (asT<int?>(room["status"]) ?? 0) == 2;
+-    var roomStatus = (asT<int?>(room["status"]) ?? 0) == 2;
++    return _buildWebRoomDetail(
++      webRid,
++      room,
++      anchor,
++      userUniqueId: roomData["userStore"]?["odin"]?["user_unique_id"]
++          ?.toString(),
++    );
++  }
  
-     // 主要是为了获取cookie,用于弹幕websocket连接
-@@ -390,10 +408,10 @@ class DouyinSite implements LiveSite {
-       cover: roomStatus ? room["cover"]["url_list"][0].toString() : "",
-       userName: roomStatus
-           ? owner["nickname"].toString()
--          : anchor["nickname"].toString(),
-+          : anchor?["nickname"]?.toString() ?? "",
-       userAvatar: roomStatus
-           ? owner["avatar_thumb"]["url_list"][0].toString()
--          : anchor["avatar_thumb"]["url_list"][0].toString(),
-+          : _firstImageUrl(anchor?["avatar_thumb"]),
-       online: roomStatus
-           ? asT<int?>(room["room_view_stats"]["display_value"]) ?? 0
-           : 0,
-@@ -411,6 +429,79 @@ class DouyinSite implements LiveSite {
-     );
-   }
- 
+-    // 主要是为了获取cookie,用于弹幕websocket连接
+-    var headers = await getRequestHeaders();
 +  // 部分直播间的网页响应只有主播资料，需要再按主播标识查询当前房间。
 +  // 参考 June6699/dart_simple_live 的 364097ad 和 468ca69f。
 +  Future<LiveRoomDetail> _getRoomDetailByAnchor(
@@ -98,46 +494,65 @@ index 9c1fc82..dd76991 100644
 +    );
 +    final data = result is Map ? result["data"] : null;
 +    final room = data is Map ? data["room"] : null;
-+    final roomId = room is Map
-+        ? (room["id_str"] ?? room["id"])?.toString() ?? ""
-+        : "";
-+    if (room is! Map || roomId.isEmpty || roomId == "0") {
++    if (room is! Map || room.isEmpty) {
 +      throw CoreError("抖音移动端未返回有效的直播间数据");
 +    }
-+
-+    final owner = asT<Map?>(room["owner"]) ?? anchor;
-+    final status = int.tryParse(room["status"].toString());
-+    if (status == null) {
-+      throw CoreError("抖音移动端未返回直播状态");
++    return _buildWebRoomDetail(webRid, room, anchor);
++  }
+ 
++  Future<LiveRoomDetail> _buildWebRoomDetail(
++    String webRid,
++    Map room,
++    Map? anchor, {
++    String? userUniqueId,
++  }) async {
++    final isLive = _readRoomStatus(room) == 2;
++    final roomId = (room["id_str"] ?? room["id"])?.toString() ?? "";
++    if (isLive && (roomId.isEmpty || roomId == "0")) {
++      throw CoreError("抖音未返回有效的直播间编号");
 +    }
-+    final isLive = status == 2;
++    final owner = asT<Map?>(room["owner"]);
++    final user = isLive ? owner ?? anchor : anchor ?? owner;
 +    final stats = asT<Map?>(room["room_view_stats"]);
 +    final headers = await getRequestHeaders();
-+    return LiveRoomDetail(
-+      roomId: webRid,
+     return LiveRoomDetail(
+       roomId: webRid,
+-      title: room["title"].toString(),
+-      cover: roomStatus ? room["cover"]["url_list"][0].toString() : "",
+-      userName: roomStatus
+-          ? owner["nickname"].toString()
+-          : anchor["nickname"].toString(),
+-      userAvatar: roomStatus
+-          ? owner["avatar_thumb"]["url_list"][0].toString()
+-          : anchor["avatar_thumb"]["url_list"][0].toString(),
+-      online: roomStatus
+-          ? asT<int?>(room["room_view_stats"]["display_value"]) ?? 0
 +      title: room["title"]?.toString() ?? "",
 +      cover: isLive ? _firstImageUrl(room["cover"]) : "",
-+      userName: (owner["nickname"] ?? anchor["nickname"])?.toString() ?? "",
++      userName: (user?["nickname"] ?? anchor?["nickname"])?.toString() ?? "",
 +      userAvatar: _firstImageUrl(
-+        owner["avatar_thumb"] ?? anchor["avatar_thumb"],
++        user?["avatar_thumb"] ?? anchor?["avatar_thumb"],
 +      ),
 +      online: isLive
 +          ? int.tryParse(stats?["display_value"].toString() ?? "") ?? 0
-+          : 0,
+           : 0,
+-      status: roomStatus,
 +      status: isLive,
-+      url: "https://live.douyin.com/$webRid",
-+      introduction: owner["signature"]?.toString() ?? "",
-+      notice: "",
-+      danmakuData: DouyinDanmakuArgs(
-+        webRid: webRid,
-+        roomId: roomId,
-+        userId: generateRandomNumber(12).toString(),
-+        cookie: headers["cookie"],
-+      ),
+       url: "https://live.douyin.com/$webRid",
+       introduction: owner?["signature"]?.toString() ?? "",
+       notice: "",
+       danmakuData: DouyinDanmakuArgs(
+         webRid: webRid,
+         roomId: roomId,
+-        userId: userUniqueId,
++        userId: userUniqueId ?? generateRandomNumber(12).toString(),
+         cookie: headers["cookie"],
+       ),
+-      data: roomStatus ? room["stream_url"] : {},
 +      data: isLive ? room["stream_url"] ?? {} : {},
-+    );
-+  }
-+
+     );
+   }
+ 
 +  String _firstImageUrl(dynamic image) {
 +    final urls = image is Map ? image["url_list"] : null;
 +    return urls is List && urls.isNotEmpty ? urls.first.toString() : "";
@@ -146,12 +561,177 @@ index 9c1fc82..dd76991 100644
    /// 读取用户的唯一ID
    /// - [webRid] 直播间RID
    // ignore: unused_element
+@@ -426,10 +543,18 @@ class DouyinSite implements LiveSite {
+   /// 进入直播间前需要先获取cookie
+   /// - [webRid] 直播间RID
+   Future<String> _getWebCookie(String webRid) async {
++    final requestHeaders = await getRequestHeaders();
++    final baseCookie = requestHeaders["cookie"]?.toString() ?? "";
++    if (cookie.isNotEmpty) {
++      return baseCookie;
++    }
+     var headResp = await HttpClient.instance.head(
+       "https://live.douyin.com/$webRid",
+-      header: headers,
++      header: requestHeaders,
+     );
++    if (_isRequestRestricted(headResp.statusCode)) {
++      throw CoreError("抖音直播间网页访问失败", statusCode: headResp.statusCode!);
++    }
+     var dyCookie = "";
+     headResp.headers["set-cookie"]?.forEach((element) {
+       var cookie = element.split(";")[0];
+@@ -443,7 +568,7 @@ class DouyinSite implements LiveSite {
+         dyCookie += "$cookie;";
+       }
+     });
+-    return dyCookie;
++    return dyCookie.isNotEmpty ? dyCookie : baseCookie;
+   }
+ 
+   /// 通过webRid获取直播间Web信息
+@@ -461,18 +586,33 @@ class DouyinSite implements LiveSite {
+       },
+     );
+ 
++    if (result.trim().isEmpty) {
++      throw CoreError("抖音直播间页面返回为空");
++    }
++
+     var renderData =
+         RegExp(
+           r'\{\\"state\\":\{\\"appStore.*?\]\\n',
+         ).firstMatch(result)?.group(0) ??
+         "";
++    if (renderData.isEmpty) {
++      throw CoreError("抖音直播间网页未返回房间信息");
++    }
+     var str = renderData
+         .trim()
+         .replaceAll('\\"', '"')
+         .replaceAll(r"\\", r"\")
+         .replaceAll(']\\n', "");
+-    var renderDataJson = json.decode(str);
+-    return renderDataJson["state"];
++    try {
++      final renderDataJson = json.decode(str);
++      final state = renderDataJson is Map ? renderDataJson["state"] : null;
++      if (state is Map) {
++        return state;
++      }
++    } on FormatException {
++      throw CoreError("抖音直播间网页房间信息格式异常");
++    }
++    throw CoreError("抖音直播间网页未返回房间信息");
+   }
+ 
+   /// 通过webRid获取直播间Web信息
+@@ -481,7 +621,7 @@ class DouyinSite implements LiveSite {
+     String serverUrl = "https://live.douyin.com/webcast/room/web/enter/";
+ 
+     // 提前获取 headers
+-    var requestHeader = await getRequestHeaders();
++    var requestHeader = {...await getRequestHeaders()};
+ 
+     // 使用动态 Referer（包含房间号，参考 DouyinLiveRecorder）
+     requestHeader["Referer"] = "https://live.douyin.com/$webRid";
+@@ -511,10 +651,21 @@ class DouyinSite implements LiveSite {
+     );
+ 
+     if (result is! Map) {
+-      throw Exception("抖音接口返回格式异常");
++      throw CoreError("抖音直播间接口返回格式异常");
+     }
+ 
+-    return result["data"];
++    final statusCode = int.tryParse(result["status_code"]?.toString() ?? "");
++    if (_isRequestRestricted(statusCode)) {
++      throw CoreError("抖音直播间接口访问失败", statusCode: statusCode!);
++    }
++    if (statusCode != null && statusCode != 0) {
++      throw CoreError("抖音直播间接口返回异常（$statusCode）");
++    }
++    final data = result["data"];
++    if (data is! Map) {
++      throw CoreError("抖音直播间接口未返回房间信息");
++    }
++    return data;
+   }
+ 
+   /// 通过roomId获取直播间信息
+@@ -538,20 +689,22 @@ class DouyinSite implements LiveSite {
+   @override
+   Future<List<LivePlayQuality>> getPlayQualites({
+     required LiveRoomDetail detail,
+-  }) async {
++  }) async => _playQualities(detail);
++
++  List<LivePlayQuality> _playQualities(LiveRoomDetail detail) {
+     List<LivePlayQuality> qualities = [];
+ 
+     try {
+       var liveCoreData = detail.data["live_core_sdk_data"];
+ 
+       if (liveCoreData == null) {
+-        return qualities;
++        return _defaultPlayQuality(detail.data);
+       }
+ 
+       var pullData = liveCoreData["pull_data"];
+ 
+       if (pullData == null) {
+-        return qualities;
++        return _defaultPlayQuality(detail.data);
+       }
+ 
+       var options = pullData["options"];
+@@ -625,7 +778,30 @@ class DouyinSite implements LiveSite {
+ 
+     qualities.sort((a, b) => b.sort.compareTo(a.sort));
+     _logDebug("获取到的画质列表: ${qualities.map((q) => q.quality).toList()}");
+-    return qualities;
++    return qualities.isEmpty ? _defaultPlayQuality(detail.data) : qualities;
++  }
++
++  List<LivePlayQuality> _defaultPlayQuality(dynamic stream) {
++    if (stream is! Map) {
++      return [];
++    }
++    final urls = <String>{};
++    for (final field in ["hls_pull_url_map", "flv_pull_url"]) {
++      final links = stream[field];
++      if (links is Map) {
++        for (final url in links.values.whereType<String>()) {
++          final uri = Uri.tryParse(url);
++          if (uri != null &&
++              (uri.scheme == "https" || uri.scheme == "http") &&
++              uri.host.isNotEmpty) {
++            urls.add(url);
++          }
++        }
++      }
++    }
++    return urls.isEmpty
++        ? []
++        : [LivePlayQuality(quality: "默认线路", sort: 0, data: urls.toList())];
+   }
+ 
+   @override
+@@ -748,7 +924,7 @@ class DouyinSite implements LiveSite {
+ 
+   @override
+   Future<bool> getLiveStatus({required String roomId}) async {
+-    var result = await getRoomDetail(roomId: roomId);
++    var result = await getRoomDetail(roomId: roomId, refresh: true);
+     return result.status;
+   }
+ 
 diff --git a/simple_live_core/test/douyin_room_fallback_test.dart b/simple_live_core/test/douyin_room_fallback_test.dart
 new file mode 100644
-index 0000000..d10081a
+index 0000000..464c302
 --- /dev/null
 +++ b/simple_live_core/test/douyin_room_fallback_test.dart
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,349 @@
 +import 'dart:convert';
 +
 +import 'package:dio/dio.dart';
@@ -196,12 +776,20 @@ index 0000000..d10081a
 +    dio.close(force: true);
 +  });
 +
-+  void stubResponses({required Map webResponse, Map? mobileRoom}) {
++  void stubResponses({
++    required Map webResponse,
++    Map? mobileRoom,
++    Map? htmlRoom,
++    String? htmlOverride,
++  }) {
 +    final htmlState = <String, dynamic>{
 +      'state': {
 +        'appStore': <String, dynamic>{},
 +        'roomStore': {
-+          'roomInfo': {'anchor': anchor},
++          'roomInfo': {
++            'anchor': anchor,
++            if (htmlRoom != null) 'room': htmlRoom,
++          },
 +        },
 +      },
 +    };
@@ -220,13 +808,31 @@ index 0000000..d10081a
 +          } else if (options.method == 'HEAD') {
 +            payload = '';
 +          } else {
-+            payload = html;
++            payload = htmlOverride ?? html;
 +          }
 +          handler.resolve(Response(requestOptions: options, data: payload));
 +        },
 +      ),
 +    );
 +  }
++
++  test('simultaneous follow and playback lookups share one request', () async {
++    stubResponses(
++      webResponse: {
++        'data': [
++          {'id_str': currentRoomId, 'status': 2, 'stream_url': stream},
++        ],
++      },
++    );
++
++    final details = await Future.wait([
++      site.getRoomDetail(roomId: webRid, refresh: true),
++      site.getRoomDetail(roomId: webRid),
++    ]);
++    expect(details.every((detail) => detail.status), isTrue);
++    expect(identical(details.first, details.last), isTrue);
++    expect(requests, hasLength(1));
++  });
 +
 +  test(
 +    'a web response without room details restores status and stream',
@@ -255,14 +861,147 @@ index 0000000..d10081a
 +      expect(requests.map((request) => request.uri.path), [
 +        '/webcast/room/web/enter/',
 +        '/webcast/room/reflow/info/',
-+        '/webcast/room/web/enter/',
-+        '/webcast/room/reflow/info/',
 +      ]);
 +      expect(requests.last.queryParameters['sec_user_id'], 'test-anchor');
 +      expect(
 +        requests.last.headers.keys.map((key) => key.toLowerCase()),
 +        isNot(contains('cookie')),
 +      );
++    },
++  );
++
++  test(
++    'a fresh lookup can replace cached playback details with offline',
++    () async {
++      final webResponse = <String, Object>{
++        'data': [
++          {'id_str': currentRoomId, 'status': '2', 'stream_url': stream},
++        ],
++      };
++      stubResponses(webResponse: webResponse);
++      expect((await site.getRoomDetail(roomId: webRid)).status, isTrue);
++      webResponse['data'] = [
++        {'id_str': currentRoomId, 'status': 4},
++      ];
++      expect((await site.getRoomDetail(roomId: webRid)).status, isTrue);
++      expect(requests, hasLength(1));
++      expect(
++        (await site.getRoomDetail(roomId: webRid, refresh: true)).status,
++        isFalse,
++      );
++      expect((await site.getRoomDetail(roomId: webRid)).status, isFalse);
++      expect(requests, hasLength(3));
++    },
++  );
++
++  test(
++    'an incomplete API status uses the live HTML room and direct HLS',
++    () async {
++      stubResponses(
++        webResponse: {
++          'data': [
++            {'status': 0},
++          ],
++        },
++        htmlRoom: {
++          'id_str': currentRoomId,
++          'status': '2',
++          'stream_url': {
++            'hls_pull_url_map': {'HD': hlsUrl},
++          },
++        },
++      );
++
++      expect(await site.getLiveStatus(roomId: webRid), isTrue);
++      final detail = await site.getRoomDetail(roomId: webRid);
++      final qualities = await site.getPlayQualites(detail: detail);
++      final play = await site.getPlayUrls(
++        detail: detail,
++        quality: qualities.single,
++      );
++      expect(play.urls, [hlsUrl]);
++      expect(requests, hasLength(3));
++    },
++  );
++
++  test(
++    'an explicit 444 is reported without retrying or marking offline',
++    () async {
++      dio.interceptors.add(
++        InterceptorsWrapper(
++          onRequest: (options, handler) {
++            requests.add(options);
++            handler.reject(
++              DioException.badResponse(
++                statusCode: 444,
++                requestOptions: options,
++                response: Response(requestOptions: options, statusCode: 444),
++              ),
++            );
++          },
++        ),
++      );
++
++      await expectLater(
++        site.getLiveStatus(roomId: webRid),
++        throwsA(
++          isA<CoreError>().having(
++            (error) => error.statusCode,
++            'statusCode',
++            444,
++          ),
++        ),
++      );
++      expect(requests, hasLength(1));
++    },
++  );
++
++  test('malformed room HTML reports a specific error', () async {
++    stubResponses(webResponse: {'data': []}, htmlOverride: '<html></html>');
++
++    await expectLater(
++      site.getRoomDetail(roomId: webRid),
++      throwsA(
++        isA<CoreError>().having(
++          (error) => error.message,
++          'message',
++          contains('网页'),
++        ),
++      ),
++    );
++  });
++
++  test(
++    'a temporary empty response retries once and restores playback',
++    () async {
++      var apiCalls = 0;
++      dio.interceptors.add(
++        InterceptorsWrapper(
++          onRequest: (options, handler) {
++            requests.add(options);
++            Object data = '';
++            if (options.uri.path == '/webcast/room/web/enter/' &&
++                ++apiCalls == 2) {
++              data = {
++                'data': {
++                  'data': [
++                    {
++                      'id_str': currentRoomId,
++                      'status': 2,
++                      'stream_url': stream,
++                    },
++                  ],
++                },
++              };
++            }
++            handler.resolve(Response(requestOptions: options, data: data));
++          },
++        ),
++      );
++
++      expect((await site.getRoomDetail(roomId: webRid)).status, isTrue);
++      expect(apiCalls, 2);
++      expect(requests, hasLength(4));
 +    },
 +  );
 +
@@ -290,6 +1029,22 @@ index 0000000..d10081a
 +    );
 +
 +    expect(await site.getLiveStatus(roomId: webRid), isFalse);
++  });
++
++  test('a restricted page placeholder is not recorded as offline', () async {
++    stubResponses(
++      webResponse: {
++        'enter_mode': 1,
++        'data': [
++          {'status': 4},
++        ],
++        'user': anchor,
++      },
++      mobileRoom: {'id_str': currentRoomId, 'status': 2, 'stream_url': stream},
++    );
++
++    expect(await site.getLiveStatus(roomId: webRid), isTrue);
++    expect(requests, hasLength(2));
 +  });
 +
 +  test(
