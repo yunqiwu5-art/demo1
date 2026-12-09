@@ -1,0 +1,277 @@
+diff --git a/simple_live_core/lib/src/douyin_site.dart b/simple_live_core/lib/src/douyin_site.dart
+index 9c1fc82..18127e5 100644
+--- a/simple_live_core/lib/src/douyin_site.dart
++++ b/simple_live_core/lib/src/douyin_site.dart
+@@ -325,7 +325,16 @@ class DouyinSite implements LiveSite {
+     // 读取房间信息
+     var data = await _getRoomDataByApi(webRid);
+ 
+-    var roomData = data["data"][0];
++    final rooms = data["data"];
++    if (rooms is! List || rooms.isEmpty) {
++      final anchor = asT<Map?>(data["user"]);
++      if (data["enter_mode"].toString() == "1" && anchor != null) {
++        return _getRoomDetailByAnchor(webRid, anchor);
++      }
++      throw CoreError("抖音直播间数据为空");
++    }
++
++    var roomData = rooms.first;
+     var userData = data["user"];
+     var roomId = roomData["id_str"].toString();
+ 
+@@ -372,13 +381,21 @@ class DouyinSite implements LiveSite {
+   /// - 返回直播间信息
+   Future<LiveRoomDetail> _getRoomDetailByWebRidHtml(String webRid) async {
+     var roomData = await _getRoomDataByHtml(webRid);
+-    var roomId = roomData["roomStore"]["roomInfo"]["room"]["id_str"].toString();
++    final roomInfo = roomData["roomStore"]?["roomInfo"];
++    final room = roomInfo?["room"];
++    final anchor = asT<Map?>(roomInfo?["anchor"]);
++    if (room is! Map || room.isEmpty) {
++      if (anchor != null) {
++        return _getRoomDetailByAnchor(webRid, anchor);
++      }
++      throw CoreError("抖音直播间数据为空");
++    }
++
++    var roomId = room["id_str"].toString();
+     var userUniqueId = roomData["userStore"]["odin"]["user_unique_id"]
+         .toString();
+ 
+-    var room = roomData["roomStore"]["roomInfo"]["room"];
+     var owner = room["owner"];
+-    var anchor = roomData["roomStore"]["roomInfo"]["anchor"];
+     var roomStatus = (asT<int?>(room["status"]) ?? 0) == 2;
+ 
+     // 主要是为了获取cookie,用于弹幕websocket连接
+@@ -390,10 +407,10 @@ class DouyinSite implements LiveSite {
+       cover: roomStatus ? room["cover"]["url_list"][0].toString() : "",
+       userName: roomStatus
+           ? owner["nickname"].toString()
+-          : anchor["nickname"].toString(),
++          : anchor?["nickname"]?.toString() ?? "",
+       userAvatar: roomStatus
+           ? owner["avatar_thumb"]["url_list"][0].toString()
+-          : anchor["avatar_thumb"]["url_list"][0].toString(),
++          : _firstImageUrl(anchor?["avatar_thumb"]),
+       online: roomStatus
+           ? asT<int?>(room["room_view_stats"]["display_value"]) ?? 0
+           : 0,
+@@ -411,6 +428,77 @@ class DouyinSite implements LiveSite {
+     );
+   }
+ 
++  // 部分直播间的网页响应只有主播资料，需要再按主播标识查询当前房间。
++  // 参考 June6699/dart_simple_live 的 364097ad 和 468ca69f。
++  Future<LiveRoomDetail> _getRoomDetailByAnchor(
++    String webRid,
++    Map anchor,
++  ) async {
++    final secUserId = anchor["sec_uid"]?.toString() ?? "";
++    if (secUserId.isEmpty) {
++      throw CoreError("抖音直播间数据为空，缺少主播标识");
++    }
++
++    final result = await HttpClient.instance.getJson(
++      "https://webcast.amemv.com/webcast/room/reflow/info/",
++      queryParameters: {
++        "app_id": "1128",
++        "live_id": "1",
++        "verifyFp": "",
++        "room_id": "2",
++        "type_id": "0",
++        "sec_user_id": secUserId,
++      },
++      header: {
++        "Referer": "https://webcast.amemv.com/",
++        "User-Agent": kDefaultUserAgent,
++      },
++    );
++    final data = result is Map ? result["data"] : null;
++    final room = data is Map ? data["room"] : null;
++    final roomId = room is Map
++        ? (room["id_str"] ?? room["id"])?.toString() ?? ""
++        : "";
++    if (room is! Map || roomId.isEmpty || roomId == "0") {
++      throw CoreError("抖音移动端未返回有效的直播间数据");
++    }
++
++    final owner = asT<Map?>(room["owner"]) ?? anchor;
++    final status = int.tryParse(room["status"].toString());
++    if (status == null) {
++      throw CoreError("抖音移动端未返回直播状态");
++    }
++    final isLive = status == 2;
++    final stats = asT<Map?>(room["room_view_stats"]);
++    final headers = await getRequestHeaders();
++    return LiveRoomDetail(
++      roomId: webRid,
++      title: room["title"]?.toString() ?? "",
++      cover: isLive ? _firstImageUrl(room["cover"]) : "",
++      userName: (owner["nickname"] ?? anchor["nickname"])?.toString() ?? "",
++      userAvatar: _firstImageUrl(owner["avatar_thumb"] ?? anchor["avatar_thumb"]),
++      online: isLive
++          ? int.tryParse(stats?["display_value"].toString() ?? "") ?? 0
++          : 0,
++      status: isLive,
++      url: "https://live.douyin.com/$webRid",
++      introduction: owner["signature"]?.toString() ?? "",
++      notice: "",
++      danmakuData: DouyinDanmakuArgs(
++        webRid: webRid,
++        roomId: roomId,
++        userId: generateRandomNumber(12).toString(),
++        cookie: headers["cookie"],
++      ),
++      data: isLive ? room["stream_url"] ?? {} : {},
++    );
++  }
++
++  String _firstImageUrl(dynamic image) {
++    final urls = image is Map ? image["url_list"] : null;
++    return urls is List && urls.isNotEmpty ? urls.first.toString() : "";
++  }
++
+   /// 读取用户的唯一ID
+   /// - [webRid] 直播间RID
+   // ignore: unused_element
+diff --git a/simple_live_core/test/douyin_room_fallback_test.dart b/simple_live_core/test/douyin_room_fallback_test.dart
+new file mode 100644
+index 0000000..858f618
+--- /dev/null
++++ b/simple_live_core/test/douyin_room_fallback_test.dart
+@@ -0,0 +1,133 @@
++import 'dart:convert';
++
++import 'package:dio/dio.dart';
++import 'package:simple_live_core/simple_live_core.dart';
++import 'package:simple_live_core/src/common/http_client.dart';
++import 'package:test/test.dart';
++
++const webRid = '123456789012';
++const currentRoomId = '1234567890123456789';
++const anchor = {'sec_uid': 'test-anchor', 'nickname': '主播'};
++const hlsUrl = 'https://example.test/stream.m3u8';
++const stream = {
++  'live_core_sdk_data': {
++    'pull_data': {
++      'options': {
++        'qualities': [
++          {'name': '高清', 'level': 1, 'sdk_key': 'hd'},
++        ],
++      },
++      'stream_data': '{"data":{"hd":{"main":{"hls":"$hlsUrl"}}}}',
++    },
++  },
++};
++
++void main() {
++  late Dio originalDio;
++  late Dio dio;
++  late DouyinSite site;
++  late List<RequestOptions> requests;
++
++  setUp(() {
++    originalDio = HttpClient.instance.dio;
++    dio = Dio();
++    HttpClient.instance.dio = dio;
++    site = DouyinSite();
++    requests = [];
++  });
++
++  tearDown(() {
++    HttpClient.instance.dio = originalDio;
++    dio.close(force: true);
++  });
++
++  void stubResponses({required Map webResponse, Map? mobileRoom}) {
++    final htmlState = <String, dynamic>{
++      'state': {
++        'appStore': <String, dynamic>{},
++        'roomStore': {'roomInfo': {'anchor': anchor}},
++      },
++    };
++    final html = jsonEncode(htmlState).replaceAll('"', r'\"') + r']\n';
++    dio.interceptors.add(InterceptorsWrapper(onRequest: (options, handler) {
++      requests.add(options);
++      final Object? payload;
++      if (options.uri.host == 'webcast.amemv.com') {
++        payload = {'data': {'room': mobileRoom}};
++      } else if (options.uri.path == '/webcast/room/web/enter/') {
++        payload = {'data': webResponse};
++      } else if (options.method == 'HEAD') {
++        payload = '';
++      } else {
++        payload = html;
++      }
++      handler.resolve(Response(requestOptions: options, data: payload));
++    }));
++  }
++
++  test('a web response without room details restores status and stream', () async {
++    stubResponses(
++      webResponse: {'enter_mode': 1, 'data': [], 'user': anchor},
++      mobileRoom: {'id_str': currentRoomId, 'status': 2, 'stream_url': stream},
++    );
++
++    expect(await site.getLiveStatus(roomId: webRid), isTrue);
++    final detail = await site.getRoomDetail(roomId: webRid);
++    expect(detail.roomId, webRid);
++    expect(detail.userName, '主播');
++    expect(detail.data, stream);
++    expect(detail.danmakuData.roomId, currentRoomId);
++    final qualities = await site.getPlayQualites(detail: detail);
++    final play = await site.getPlayUrls(detail: detail, quality: qualities.single);
++    expect(play.urls, [hlsUrl]);
++    expect(requests.map((request) => request.uri.path), [
++      '/webcast/room/web/enter/',
++      '/webcast/room/reflow/info/',
++      '/webcast/room/web/enter/',
++      '/webcast/room/reflow/info/',
++    ]);
++    expect(requests.last.queryParameters['sec_user_id'], 'test-anchor');
++    expect(requests.last.headers.keys.map((key) => key.toLowerCase()),
++        isNot(contains('cookie')));
++  });
++
++  test('HTML with only anchor details also restores the room', () async {
++    stubResponses(
++      webResponse: {'data': []},
++      mobileRoom: {'id_str': currentRoomId, 'status': 2, 'stream_url': stream},
++    );
++
++    final detail = await site.getRoomDetail(roomId: webRid);
++    expect(detail.status, isTrue);
++    expect(detail.data, stream);
++    expect(requests.map((request) => request.method), ['GET', 'HEAD', 'GET', 'GET']);
++  });
++
++  test('the fallback preserves an explicit offline status', () async {
++    stubResponses(
++      webResponse: {'enter_mode': 1, 'data': [], 'user': anchor},
++      mobileRoom: {'id_str': currentRoomId, 'status': 4},
++    );
++
++    expect(await site.getLiveStatus(roomId: webRid), isFalse);
++  });
++
++  test('a normal web response does not query the alternative endpoint', () async {
++    stubResponses(webResponse: {
++      'data': [{'id_str': currentRoomId, 'status': 4, 'title': ''}],
++      'user': {
++        ...anchor,
++        'avatar_thumb': {'url_list': ['https://example.test/avatar']},
++      },
++    });
++
++    expect(await site.getLiveStatus(roomId: webRid), isFalse);
++    expect(requests.single.uri.path, '/webcast/room/web/enter/');
++  });
++
++  test('missing alternative data is an error rather than an offline status', () async {
++    stubResponses(webResponse: {'enter_mode': 1, 'data': [], 'user': anchor});
++
++    await expectLater(site.getLiveStatus(roomId: webRid), throwsA(isA<CoreError>()));
++  });
++}
