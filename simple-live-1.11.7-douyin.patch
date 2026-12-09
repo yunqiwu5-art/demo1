@@ -1,488 +1,28 @@
-diff --git a/simple_live_app/lib/modules/follow_user/follow_user_controller.dart b/simple_live_app/lib/modules/follow_user/follow_user_controller.dart
-index 446957f..da60553 100644
---- a/simple_live_app/lib/modules/follow_user/follow_user_controller.dart
-+++ b/simple_live_app/lib/modules/follow_user/follow_user_controller.dart
-@@ -45,27 +45,14 @@ class FollowUserController extends BasePageController<FollowUser> {
-   }
- 
-   @override
--  Future refreshData() async {
--    await FollowService.instance.loadData();
-+  Future<void> refreshData() async {
-+    final refresh = FollowService.instance.loadData();
-     updateTagList();
--    super.refreshData();
--  }
--
--  @override
--  Future<List<FollowUser>> getData(int page, int pageSize) async {
--    if (page > 1) {
--      return Future.value([]);
--    }
--    if (filterMode.value.tag == "全部") {
--      return FollowService.instance.followList.value;
--    } else if (filterMode.value.tag == "直播中") {
--      return FollowService.instance.liveList.value;
--    } else if (filterMode.value.tag == "未开播") {
--      return FollowService.instance.notLiveList.value;
--    } else {
--      FollowService.instance.filterDataByTag(filterMode.value);
--      return FollowService.instance.curTagFollowList.value;
--    }
-+    filterData();
-+    await Future.any<void>([
-+      refresh,
-+      Future<void>.delayed(const Duration(milliseconds: 600)),
-+    ]);
-   }
- 
-   void updateTagList() {
-@@ -79,16 +66,23 @@ class FollowUserController extends BasePageController<FollowUser> {
-   }
- 
-   void filterData() {
-+    final service = FollowService.instance;
-+    final Iterable<FollowUser> users;
-     if (filterMode.value.tag == "全部") {
--      list.assignAll(FollowService.instance.followList.value);
-+      users = service.followList;
-     } else if (filterMode.value.tag == "直播中") {
--      list.assignAll(FollowService.instance.liveList.value);
-+      users = service.liveList;
-     } else if (filterMode.value.tag == "未开播") {
--      list.assignAll(FollowService.instance.notLiveList.value);
-+      users = service.notLiveList;
-     } else {
--      FollowService.instance.filterDataByTag(filterMode.value);
--      list.assignAll(FollowService.instance.curTagFollowList);
-+      service.filterDataByTag(filterMode.value);
-+      users = service.curTagFollowList;
-     }
-+    final seen = <(String, String)>{};
-+    list.value = users
-+        .where((user) => seen.add((user.siteId, user.roomId.trim())))
-+        .toList();
-+    pageEmpty.value = list.isEmpty;
-   }
- 
-   void setFilterMode(FollowUserTag tag) {
-@@ -194,6 +188,7 @@ class FollowUserController extends BasePageController<FollowUser> {
-   @override
-   void onClose() {
-     onUpdatedIndexedStream?.cancel();
-+    onUpdatedListStream?.cancel();
-     super.onClose();
-   }
- }
-diff --git a/simple_live_app/lib/modules/follow_user/follow_user_page.dart b/simple_live_app/lib/modules/follow_user/follow_user_page.dart
-index 354f391..4912c4c 100644
---- a/simple_live_app/lib/modules/follow_user/follow_user_page.dart
-+++ b/simple_live_app/lib/modules/follow_user/follow_user_page.dart
-@@ -153,11 +153,13 @@ class FollowUserPage extends GetView<FollowUserController> {
-               crossAxisCount: count,
-               pageController: controller,
-               firstRefresh: true,
-+              enableLoadMore: false,
-               showPCRefreshButton: false,
-               itemBuilder: (_, i) {
-                 var item = controller.list[i];
-                 var site = Sites.allSites[item.siteId]!;
-                 return FollowUserItem(
-+                  key: ValueKey((item.siteId, item.roomId.trim())),
-                   item: item,
-                   onRemove: () {
-                     controller.removeItem(item);
-diff --git a/simple_live_app/lib/modules/live_room/live_room_controller.dart b/simple_live_app/lib/modules/live_room/live_room_controller.dart
-index bf689b5..7a415bb 100644
---- a/simple_live_app/lib/modules/live_room/live_room_controller.dart
-+++ b/simple_live_app/lib/modules/live_room/live_room_controller.dart
-@@ -101,7 +101,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
- 
-   /// 直播间加载失败
-   var loadError = false.obs;
--  Error? error;
-+  Object? error;
-+  StackTrace? errorStackTrace;
- 
-   // 开播时长状态变量
-   var liveDuration = "00:00:00".obs;
-@@ -180,7 +181,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
-     superChats.clear();
-     liveDanmaku.stop();
- 
--    loadData();
-+    loadData(refresh: true);
-   }
- 
-   /// 聊天栏始终滚动到底部
-@@ -278,14 +279,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
-   }
- 
-   /// 加载直播间信息
--  void loadData() async {
-+  void loadData({bool refresh = false}) async {
-     try {
-       SmartDialog.showLoading(msg: "");
-       loadError.value = false;
-       error = null;
-+      errorStackTrace = null;
-       update();
-       addSysMsg("正在读取直播间信息");
--      detail.value = await site.liveSite.getRoomDetail(roomId: roomId);
-+      final liveSite = site.liveSite;
-+      detail.value = liveSite is DouyinSite
-+          ? await liveSite.getRoomDetail(roomId: roomId, refresh: refresh)
-+          : await liveSite.getRoomDetail(roomId: roomId);
- 
-       if (site.id == Constant.kDouyin) {
-         // 1.6.0之前收藏的WebRid
-@@ -331,11 +336,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
-       initDanmau();
-       liveDanmaku.start(detail.value?.danmakuData);
-       startLiveDurationTimer(); // 启动开播时长定时器
--    } catch (e) {
-+    } catch (e, stackTrace) {
-       Log.logPrint(e);
--      //SmartDialog.showToast(e.toString());
-+      error = e;
-+      errorStackTrace = stackTrace;
-       loadError.value = true;
--      error = e as Error;
-     } finally {
-       SmartDialog.dismiss(status: SmartStatus.loading);
-     }
-@@ -999,7 +1004,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
- 错误信息：
- ${error?.toString()}
- ----------------
--${error?.stackTrace}''');
-+${errorStackTrace ?? error?.toString() ?? "无错误堆栈"}''');
-     SmartDialog.showToast("已复制错误信息");
-   }
- 
-diff --git a/simple_live_app/lib/services/follow_service.dart b/simple_live_app/lib/services/follow_service.dart
-index fa22ba8..960c7dc 100644
---- a/simple_live_app/lib/services/follow_service.dart
-+++ b/simple_live_app/lib/services/follow_service.dart
-@@ -2,6 +2,7 @@ import 'dart:async';
- import 'dart:collection';
- import 'dart:convert';
- import 'dart:io';
-+import 'dart:math' show min;
- 
- import 'package:file_picker/file_picker.dart';
- import 'package:flutter/material.dart';
-@@ -17,6 +18,7 @@ import 'package:simple_live_app/app/utils.dart';
- import 'package:simple_live_app/models/db/follow_user.dart';
- import 'package:simple_live_app/models/db/follow_user_tag.dart';
- import 'package:simple_live_app/services/db_service.dart';
-+import 'package:simple_live_core/simple_live_core.dart';
- 
- class FollowService extends GetxService {
-   StreamSubscription<dynamic>? subscription;
-@@ -138,16 +140,15 @@ class FollowService extends GetxService {
-   }
- 
-   Future<void> loadData({bool updateStatus = true}) async {
--    var list = DBService.instance.getFollowList();
--    getAllTagList();
--    if (list.isEmpty) {
--      updating.value = false;
--      followList.assignAll(list);
-+    if (updateStatus && updating.value) {
-       return;
-     }
-+    var list = DBService.instance.getFollowList();
-+    getAllTagList();
-     followList.assignAll(list);
--    if (updateStatus) {
--      startUpdateStatus();
-+    filterData();
-+    if (updateStatus && list.isNotEmpty) {
-+      await startUpdateStatus();
-     }
-   }
- 
-@@ -189,7 +190,7 @@ class FollowService extends GetxService {
-     return result;
-   }
- 
--  void startUpdateStatus() async {
-+  Future<void> startUpdateStatus() async {
-     updatedCount = 0;
-     updating.value = true;
- 
-@@ -200,56 +201,87 @@ class FollowService extends GetxService {
-     // 按平台交错排列，避免单一平台阻塞
-     var interleavedList = interleaveByPlatform(followList);
- 
--    // 创建任务队列
--    var taskQueue = Queue<FollowUser>.from(interleavedList);
-+    final douyinQueue = Queue<FollowUser>.from(
-+      concurrency > 1
-+          ? interleavedList.where((item) => item.siteId == Constant.kDouyin)
-+          : const <FollowUser>[],
-+    );
-+    final hasDouyinQueue = douyinQueue.isNotEmpty;
-+    final taskQueue = Queue<FollowUser>.from(
-+      hasDouyinQueue
-+          ? interleavedList.where((item) => item.siteId != Constant.kDouyin)
-+          : interleavedList,
-+    );
-+    final douyinWorkers = min(
-+      douyinQueue.length,
-+      min(3, taskQueue.isEmpty ? concurrency : concurrency - 1),
-+    );
-+    Timer? pendingUpdate;
- 
-     // 工作函数 - 持续从队列中取任务执行
--    Future<void> worker(int workerId) async {
--      while (taskQueue.isNotEmpty) {
--        var item = taskQueue.removeFirst();
-+    Future<void> worker(Queue<FollowUser> queue) async {
-+      while (queue.isNotEmpty) {
-+        var item = queue.removeFirst();
-         await updateLiveStatus(item);
-+        pendingUpdate ??= Timer(const Duration(milliseconds: 250), () {
-+          pendingUpdate = null;
-+          filterData(sort: false);
-+        });
-       }
-     }
- 
-     // 启动固定数量的并发 worker
--    var workers = <Future>[];
--    for (var i = 0; i < concurrency; i++) {
--      workers.add(worker(i));
-+    try {
-+      await Future.wait([
-+        for (var i = 0; i < douyinWorkers; i++) worker(douyinQueue),
-+        for (var i = douyinWorkers; i < concurrency; i++)
-+          worker(taskQueue),
-+      ]);
-+    } finally {
-+      pendingUpdate?.cancel();
-+      filterData();
-+      updating.value = false;
-     }
- 
--    await Future.wait(workers);
--
-     Log.logPrint("关注状态更新完成");
-   }
- 
--  Future updateLiveStatus(FollowUser item) async {
-+  Future<void> updateLiveStatus(FollowUser item) async {
-     try {
--      var site = Sites.allSites[item.siteId]!;
-+      final site = Sites.allSites[item.siteId]!.liveSite;
-+      if (site is DouyinSite) {
-+        final detail = await site.getRoomDetail(
-+          roomId: item.roomId,
-+          refresh: true,
-+          timeout: const Duration(seconds: 6),
-+        );
-+        item.liveStatus.value = detail.status ? 2 : 1;
-+        item.liveStartTime = detail.status ? detail.showTime : null;
-+        return;
-+      }
-       // 先只查状态
--      var isLiving = await site.liveSite.getLiveStatus(roomId: item.roomId);
-+      var isLiving = await site.getLiveStatus(roomId: item.roomId);
-       item.liveStatus.value = isLiving ? 2 : 1;
-       if (item.liveStatus.value == 2) {
-         // 只有正在直播时才查详细信息
--        var detail = await site.liveSite.getRoomDetail(roomId: item.roomId);
-+        var detail = await site.getRoomDetail(roomId: item.roomId);
-         item.liveStartTime = detail.showTime;
-       } else {
-         item.liveStartTime = null;
-       }
-     } catch (e) {
-       Log.logPrint(e);
--      item.liveStatus.value = 0;
-+      item.liveStatus.value = item.siteId == Constant.kDouyin ? -1 : 0;
-       item.liveStartTime = null;
-     } finally {
-       updatedCount++;
--      if (updatedCount >= followList.length) {
--        filterData();
--        updating.value = false;
--      }
-     }
-   }
- 
--  void filterData() {
--    followList.sort((a, b) => b.liveStatus.value.compareTo(a.liveStatus.value));
-+  void filterData({bool sort = true}) {
-+    if (sort) {
-+      followList.sort((a, b) => b.liveStatus.value.compareTo(a.liveStatus.value));
-+    }
-     liveList.assignAll(followList.where((x) => x.liveStatus.value == 2));
-     notLiveList.assignAll(followList.where((x) => x.liveStatus.value == 1));
-     _updatedListController.add(0);
-diff --git a/simple_live_app/lib/widgets/follow_user_item.dart b/simple_live_app/lib/widgets/follow_user_item.dart
-index 57ff392..8ee0916 100644
---- a/simple_live_app/lib/widgets/follow_user_item.dart
-+++ b/simple_live_app/lib/widgets/follow_user_item.dart
-@@ -139,7 +139,9 @@ class FollowUserItem extends StatelessWidget {
-   }
- 
-   String getStatus(int status) {
--    if (status == 0) {
-+    if (status == -1) {
-+      return "状态待确认";
-+    } else if (status == 0) {
-       return "读取中";
-     } else if (status == 1) {
-       return "未开播";
-diff --git a/simple_live_app/lib/widgets/page_grid_view.dart b/simple_live_app/lib/widgets/page_grid_view.dart
-index 14285cb..27ac88c 100644
---- a/simple_live_app/lib/widgets/page_grid_view.dart
-+++ b/simple_live_app/lib/widgets/page_grid_view.dart
-@@ -19,6 +19,7 @@ class PageGridView extends StatelessWidget {
-   final double crossAxisSpacing, mainAxisSpacing;
-   final int crossAxisCount;
-   final bool showPCRefreshButton;
-+  final bool enableLoadMore;
-   const PageGridView({
-     required this.itemBuilder,
-     required this.pageController,
-@@ -29,6 +30,7 @@ class PageGridView extends StatelessWidget {
-     this.crossAxisSpacing = 0.0,
-     this.mainAxisSpacing = 0.0,
-     this.showPCRefreshButton = true,
-+    this.enableLoadMore = true,
-     required this.crossAxisCount,
-     Key? key,
-   }) : super(key: key);
-@@ -48,7 +50,7 @@ class PageGridView extends StatelessWidget {
-             scrollController: pageController.scrollController,
-             controller: pageController.easyRefreshController,
-             firstRefresh: firstRefresh,
--            onLoad: pageController.loadData,
-+            onLoad: enableLoadMore ? pageController.loadData : null,
-             onRefresh: pageController.refreshData,
-             child: MasonryGridView.count(
-               padding: padding,
-@@ -65,7 +67,8 @@ class PageGridView extends StatelessWidget {
-             right: 0,
-             child: // 加载更多按钮
-                 Visibility(
--              visible: (Platform.isWindows ||
-+              visible: enableLoadMore &&
-+                  (Platform.isWindows ||
-                       Platform.isLinux ||
-                       Platform.isMacOS) &&
-                   pageController.canLoadMore.value &&
-diff --git a/simple_live_app/pubspec.yaml b/simple_live_app/pubspec.yaml
-index 730290b..1cba51d 100644
---- a/simple_live_app/pubspec.yaml
-+++ b/simple_live_app/pubspec.yaml
-@@ -1,5 +1,5 @@
- name: simple_live_app
--version: 1.11.7+11107
-+version: 1.11.7+11109
- publish_to: none
- description: "Simple Live APP"
- environment:
-diff --git a/simple_live_app/test/follow_user_refresh_test.dart b/simple_live_app/test/follow_user_refresh_test.dart
-new file mode 100644
-index 0000000..07daca9
---- /dev/null
-+++ b/simple_live_app/test/follow_user_refresh_test.dart
-@@ -0,0 +1,62 @@
-+import 'dart:async';
-+
-+import 'package:flutter_test/flutter_test.dart';
-+import 'package:get/get.dart';
-+import 'package:simple_live_app/models/db/follow_user.dart';
-+import 'package:simple_live_app/modules/follow_user/follow_user_controller.dart';
-+import 'package:simple_live_app/services/follow_service.dart';
-+
-+class _PendingFollowService extends FollowService {
-+  final statusChecks = Completer<void>();
-+
-+  @override
-+  void onInit() {}
-+
-+  @override
-+  Future<void> loadData({bool updateStatus = true}) => statusChecks.future;
-+}
-+
-+FollowUser _follow(String id, String siteId, String roomId) => FollowUser(
-+  id: id,
-+  roomId: roomId,
-+  siteId: siteId,
-+  userName: id,
-+  face: '',
-+  addTime: DateTime(2026),
-+);
-+
-+void main() {
-+  testWidgets('follow refresh shows a unique snapshot while checks continue', (
-+    tester,
-+  ) async {
-+    Get.testMode = true;
-+    addTearDown(Get.reset);
-+    final service = _PendingFollowService();
-+    Get.put<FollowService>(service);
-+    final controller = Get.put(FollowUserController());
-+    final douyin = _follow('douyin_123', 'douyin', '123');
-+    final duplicate = _follow('old_douyin_123', 'douyin', '123');
-+    final huya = _follow('huya_123', 'huya', '123');
-+    service.followList.assignAll([douyin, duplicate, huya]);
-+
-+    final refresh = controller.refreshData();
-+    expect(controller.list, [douyin, huya]);
-+    await tester.pump(const Duration(milliseconds: 600));
-+    await refresh;
-+    expect(service.statusChecks.isCompleted, isFalse);
-+
-+    douyin.liveStatus.value = 2;
-+    duplicate.liveStatus.value = 2;
-+    service.filterData(sort: false);
-+    await tester.pump();
-+    expect(controller.list, [douyin, huya]);
-+    controller.setFilterMode(controller.tagList[1]);
-+    expect(controller.list, [douyin]);
-+
-+    service.statusChecks.complete();
-+    service.filterData();
-+    await tester.pump();
-+    expect(controller.list, [douyin]);
-+    expect(controller.canLoadMore.value, isFalse);
-+  });
-+}
 diff --git a/simple_live_core/lib/src/douyin_site.dart b/simple_live_core/lib/src/douyin_site.dart
-index 9c1fc82..e722a50 100644
+index 9c1fc82..337f5a4 100644
 --- a/simple_live_core/lib/src/douyin_site.dart
 +++ b/simple_live_core/lib/src/douyin_site.dart
-@@ -1,8 +1,11 @@
-+import 'dart:async';
- import 'dart:convert';
- import 'dart:math';
+@@ -3,6 +3,7 @@ import 'dart:math';
  
-+import 'package:dio/dio.dart' show CancelToken;
  import 'package:simple_live_core/simple_live_core.dart';
  import 'package:simple_live_core/src/common/convert_helper.dart';
 +import 'package:simple_live_core/src/common/core_error.dart';
  import 'package:simple_live_core/src/common/http_client.dart';
  import 'package:simple_live_core/src/scripts/douyin_sign.dart';
  
-@@ -32,6 +35,11 @@ class DouyinSite implements LiveSite {
+@@ -32,6 +33,11 @@ class DouyinSite implements LiveSite {
    /// 用户设置的 cookie
    String cookie = "";
  
 +  final _recentRooms =
 +      <String, ({LiveRoomDetail detail, DateTime time, String cookie})>{};
 +  final _pendingRooms =
-+      <(String, Duration?), ({String cookie, Future<LiveRoomDetail> result})>{};
++      <String, ({String cookie, Future<LiveRoomDetail> result})>{};
 +
    void _logDebug(String msg) {
      // 同时使用 print 和 CoreLog 确保日志输出
      print("[Douyin] $msg");
-@@ -236,27 +244,83 @@ class DouyinSite implements LiveSite {
+@@ -236,19 +242,53 @@ class DouyinSite implements LiveSite {
    }
  
    @override
@@ -490,11 +30,9 @@ index 9c1fc82..e722a50 100644
 +  Future<LiveRoomDetail> getRoomDetail({
 +    required String roomId,
 +    bool refresh = false,
-+    Duration? timeout,
 +  }) async {
 +    final session = cookie;
-+    final requestKey = (roomId, timeout);
-+    final pending = _pendingRooms[requestKey];
++    final pending = _pendingRooms[roomId];
 +    if (pending != null && pending.cookie == session) {
 +      return pending.result;
 +    }
@@ -514,8 +52,10 @@ index 9c1fc82..e722a50 100644
 -    if (roomId.length <= 16) {
 -      var webRid = roomId;
 -      return await getRoomDetailByWebRid(webRid);
-+    final result = _lookupRoom(roomId, timeout);
-+    _pendingRooms[requestKey] = (cookie: session, result: result);
++    final result = roomId.length <= 16
++        ? getRoomDetailByWebRid(roomId)
++        : getRoomDetailByRoomId(roomId);
++    _pendingRooms[roomId] = (cookie: session, result: result);
 +    try {
 +      final detail = await result;
 +      if (cookie == session) {
@@ -533,47 +73,16 @@ index 9c1fc82..e722a50 100644
 +      }
 +      return detail;
 +    } finally {
-+      if (identical(_pendingRooms[requestKey]?.result, result)) {
-+        _pendingRooms.remove(requestKey);
++      if (identical(_pendingRooms[roomId]?.result, result)) {
++        _pendingRooms.remove(roomId);
 +      }
      }
-+  }
- 
+-
 -    return await getRoomDetailByRoomId(roomId);
-+  Future<LiveRoomDetail> _lookupRoom(String roomId, Duration? timeout) async {
-+    final cancel = timeout == null ? null : CancelToken();
-+    final timer = timeout == null
-+        ? null
-+        : Timer(timeout, () => cancel!.cancel());
-+    try {
-+      return roomId.length <= 16
-+          ? await getRoomDetailByWebRid(roomId, cancel: cancel)
-+          : await getRoomDetailByRoomId(roomId, cancel: cancel);
-+    } catch (e) {
-+      if (cancel?.isCancelled == true) {
-+        throw CoreError("抖音直播状态查询超时");
-+      }
-+      rethrow;
-+    } finally {
-+      timer?.cancel();
-+    }
    }
  
    /// 通过roomId获取直播间信息
-   /// - [roomId] 直播间ID
-   /// - 返回直播间信息
--  Future<LiveRoomDetail> getRoomDetailByRoomId(String roomId) async {
-+  Future<LiveRoomDetail> getRoomDetailByRoomId(
-+    String roomId, {
-+    CancelToken? cancel,
-+  }) async {
-     // 读取房间信息
--    var roomData = await _getRoomDataByRoomId(roomId);
-+    var roomData = await _getRoomDataByRoomId(roomId, cancel: cancel);
- 
-     // 通过房间信息获取WebRid
-     var webRid = roomData["data"]["room"]["owner"]["web_rid"].toString();
-@@ -269,12 +333,12 @@ class DouyinSite implements LiveSite {
+@@ -269,7 +309,7 @@ class DouyinSite implements LiveSite {
      var room = roomData["data"]["room"];
      var owner = room["owner"];
  
@@ -582,65 +91,45 @@ index 9c1fc82..e722a50 100644
  
      // roomId是一次性的，用户每次重新开播都会生成一个新的roomId
      // 所以如果roomId对应的直播间状态不是直播中，就通过webRid获取直播间信息
-     if (status == 4) {
--      var result = await getRoomDetailByWebRid(webRid);
-+      var result = await getRoomDetailByWebRid(webRid, cancel: cancel);
-       return result;
-     }
- 
-@@ -308,109 +372,205 @@ class DouyinSite implements LiveSite {
-   /// 通过WebRid获取直播间信息
-   /// - [webRid] 直播间RID
+@@ -310,12 +350,56 @@ class DouyinSite implements LiveSite {
    /// - 返回直播间信息
--  Future<LiveRoomDetail> getRoomDetailByWebRid(String webRid) async {
-+  Future<LiveRoomDetail> getRoomDetailByWebRid(
-+    String webRid, {
-+    CancelToken? cancel,
-+  }) async {
+   Future<LiveRoomDetail> getRoomDetailByWebRid(String webRid) async {
      try {
 -      var result = await _getRoomDetailByWebRidApi(webRid);
 -      return result;
-+      return await _loadWebRoom(webRid, cancel);
++      return await _loadWebRoom(webRid);
 +    } on CoreError catch (error) {
-+      if (cancel != null ||
-+          (!const ["发送GET请求失败", "抖音直播间页面返回为空"].contains(error.message) &&
-+              !const [408, 500, 502, 503, 504].contains(error.statusCode))) {
++      if (!const ["发送GET请求失败", "抖音直播间页面返回为空"].contains(error.message) &&
++          !const [408, 500, 502, 503, 504].contains(error.statusCode)) {
 +        rethrow;
 +      }
 +    }
 +    await Future<void>.delayed(const Duration(milliseconds: 500));
-+    return _loadWebRoom(webRid, cancel);
++    return _loadWebRoom(webRid);
 +  }
 +
-+  Future<LiveRoomDetail> _loadWebRoom(
-+    String webRid,
-+    CancelToken? cancel,
-+  ) async {
++  Future<LiveRoomDetail> _loadWebRoom(String webRid) async {
 +    LiveRoomDetail? apiDetail;
 +    try {
-+      apiDetail = await _getRoomDetailByWebRidApi(webRid, cancel);
-+      if (cancel != null ||
-+          !apiDetail.status ||
-+          _playQualities(apiDetail).isNotEmpty) {
++      apiDetail = await _getRoomDetailByWebRidApi(webRid);
++      if (!apiDetail.status || _playQualities(apiDetail).isNotEmpty) {
 +        return apiDetail;
 +      }
      } catch (e) {
-+      if (cancel?.isCancelled == true ||
-+          (e is CoreError && _isRequestRestricted(e.statusCode))) {
++      if (e is CoreError && _isRequestRestricted(e.statusCode)) {
 +        rethrow;
 +      }
        CoreLog.error(e);
      }
 -    return await _getRoomDetailByWebRidHtml(webRid);
 +    try {
-+      final detail = await _getRoomDetailByWebRidHtml(webRid, cancel);
++      final detail = await _getRoomDetailByWebRidHtml(webRid);
 +      if (apiDetail != null && !detail.status) {
 +        return apiDetail;
 +      }
 +      return detail;
 +    } catch (e) {
 +      if (apiDetail != null &&
-+          cancel?.isCancelled != true &&
 +          !(e is CoreError && _isRequestRestricted(e.statusCode))) {
 +        CoreLog.error(e);
 +        return apiDetail;
@@ -662,16 +151,10 @@ index 9c1fc82..e722a50 100644
    }
  
    /// 通过WebRid访问直播间API，从API中获取直播间信息
-   /// - [webRid] 直播间RID
-   /// - 返回直播间信息
--  Future<LiveRoomDetail> _getRoomDetailByWebRidApi(String webRid) async {
-+  Future<LiveRoomDetail> _getRoomDetailByWebRidApi(
-+    String webRid,
-+    CancelToken? cancel,
-+  ) async {
+@@ -325,46 +409,20 @@ class DouyinSite implements LiveSite {
      // 读取房间信息
--    var data = await _getRoomDataByApi(webRid);
--
+     var data = await _getRoomDataByApi(webRid);
+ 
 -    var roomData = data["data"][0];
 -    var userData = data["user"];
 -    var roomId = roomData["id_str"].toString();
@@ -684,8 +167,6 @@ index 9c1fc82..e722a50 100644
 -    var owner = roomData["owner"];
 -
 -    var roomStatus = (asT<int?>(roomData["status"]) ?? 0) == 2;
-+    var data = await _getRoomDataByApi(webRid, cancel);
-+
 +    final rooms = data["data"];
 +    final room = rooms is List && rooms.isNotEmpty ? rooms.first : null;
 +    final anchor = asT<Map?>(data["user"]);
@@ -694,7 +175,7 @@ index 9c1fc82..e722a50 100644
 +        (data["enter_mode"].toString() == "1" &&
 +            room["status"].toString() != "2")) {
 +      if (data["enter_mode"].toString() == "1" && anchor != null) {
-+        return _getRoomDetailByAnchor(webRid, anchor, cancel);
++        return _getRoomDetailByAnchor(webRid, anchor);
 +      }
 +      throw CoreError("抖音直播间数据为空");
 +    }
@@ -730,24 +211,19 @@ index 9c1fc82..e722a50 100644
    }
  
    /// 通过WebRid访问直播间网页，从网页HTML中获取直播间信息
-   /// - [webRid] 直播间RID
+@@ -372,45 +430,104 @@ class DouyinSite implements LiveSite {
    /// - 返回直播间信息
--  Future<LiveRoomDetail> _getRoomDetailByWebRidHtml(String webRid) async {
--    var roomData = await _getRoomDataByHtml(webRid);
+   Future<LiveRoomDetail> _getRoomDetailByWebRidHtml(String webRid) async {
+     var roomData = await _getRoomDataByHtml(webRid);
 -    var roomId = roomData["roomStore"]["roomInfo"]["room"]["id_str"].toString();
 -    var userUniqueId = roomData["userStore"]["odin"]["user_unique_id"]
 -        .toString();
-+  Future<LiveRoomDetail> _getRoomDetailByWebRidHtml(
-+    String webRid,
-+    CancelToken? cancel,
-+  ) async {
-+    var roomData = await _getRoomDataByHtml(webRid, cancel: cancel);
 +    final roomInfo = roomData["roomStore"]?["roomInfo"];
 +    final room = roomInfo?["room"];
 +    final anchor = asT<Map?>(roomInfo?["anchor"]);
 +    if (room is! Map || room.isEmpty) {
 +      if (anchor != null) {
-+        return _getRoomDetailByAnchor(webRid, anchor, cancel);
++        return _getRoomDetailByAnchor(webRid, anchor);
 +      }
 +      throw CoreError("抖音直播间数据为空");
 +    }
@@ -772,16 +248,14 @@ index 9c1fc82..e722a50 100644
 +  Future<LiveRoomDetail> _getRoomDetailByAnchor(
 +    String webRid,
 +    Map anchor,
-+    CancelToken? cancel,
 +  ) async {
 +    final secUserId = anchor["sec_uid"]?.toString() ?? "";
 +    if (secUserId.isEmpty) {
 +      throw CoreError("抖音直播间数据为空，缺少主播标识");
 +    }
- 
++
 +    final result = await HttpClient.instance.getJson(
 +      "https://webcast.amemv.com/webcast/room/reflow/info/",
-+      cancel: cancel,
 +      queryParameters: {
 +        "app_id": "1128",
 +        "live_id": "1",
@@ -802,7 +276,7 @@ index 9c1fc82..e722a50 100644
 +    }
 +    return _buildWebRoomDetail(webRid, room, anchor);
 +  }
-+
+ 
 +  Future<LiveRoomDetail> _buildWebRoomDetail(
 +    String webRid,
 +    Map room,
@@ -864,12 +338,10 @@ index 9c1fc82..e722a50 100644
    /// 读取用户的唯一ID
    /// - [webRid] 直播间RID
    // ignore: unused_element
-@@ -425,11 +585,20 @@ class DouyinSite implements LiveSite {
- 
+@@ -426,10 +543,18 @@ class DouyinSite implements LiveSite {
    /// 进入直播间前需要先获取cookie
    /// - [webRid] 直播间RID
--  Future<String> _getWebCookie(String webRid) async {
-+  Future<String> _getWebCookie(String webRid, CancelToken? cancel) async {
+   Future<String> _getWebCookie(String webRid) async {
 +    final requestHeaders = await getRequestHeaders();
 +    final baseCookie = requestHeaders["cookie"]?.toString() ?? "";
 +    if (cookie.isNotEmpty) {
@@ -879,7 +351,6 @@ index 9c1fc82..e722a50 100644
        "https://live.douyin.com/$webRid",
 -      header: headers,
 +      header: requestHeaders,
-+      cancel: cancel,
      );
 +    if (_isRequestRestricted(headResp.statusCode)) {
 +      throw CoreError("抖音直播间网页访问失败", statusCode: headResp.statusCode!);
@@ -887,7 +358,7 @@ index 9c1fc82..e722a50 100644
      var dyCookie = "";
      headResp.headers["set-cookie"]?.forEach((element) {
        var cookie = element.split(";")[0];
-@@ -443,16 +612,17 @@ class DouyinSite implements LiveSite {
+@@ -443,7 +568,7 @@ class DouyinSite implements LiveSite {
          dyCookie += "$cookie;";
        }
      });
@@ -896,19 +367,7 @@ index 9c1fc82..e722a50 100644
    }
  
    /// 通过webRid获取直播间Web信息
-   /// - [webRid] 直播间RID
--  Future<Map> _getRoomDataByHtml(String webRid) async {
--    var dyCookie = await _getWebCookie(webRid);
-+  Future<Map> _getRoomDataByHtml(String webRid, {CancelToken? cancel}) async {
-+    var dyCookie = await _getWebCookie(webRid, cancel);
-     var result = await HttpClient.instance.getText(
-       "https://live.douyin.com/$webRid",
-       queryParameters: {},
-+      cancel: cancel,
-       header: {
-         "Authority": kDefaultAuthority,
-         "Referer": kDefaultReferer,
-@@ -461,27 +631,42 @@ class DouyinSite implements LiveSite {
+@@ -461,18 +586,33 @@ class DouyinSite implements LiveSite {
        },
      );
  
@@ -944,9 +403,7 @@ index 9c1fc82..e722a50 100644
    }
  
    /// 通过webRid获取直播间Web信息
-   /// - [webRid] 直播间RID
--  Future<Map> _getRoomDataByApi(String webRid) async {
-+  Future<Map> _getRoomDataByApi(String webRid, CancelToken? cancel) async {
+@@ -481,7 +621,7 @@ class DouyinSite implements LiveSite {
      String serverUrl = "https://live.douyin.com/webcast/room/web/enter/";
  
      // 提前获取 headers
@@ -955,11 +412,7 @@ index 9c1fc82..e722a50 100644
  
      // 使用动态 Referer（包含房间号，参考 DouyinLiveRecorder）
      requestHeader["Referer"] = "https://live.douyin.com/$webRid";
-@@ -508,20 +693,33 @@ class DouyinSite implements LiveSite {
-     var result = await HttpClient.instance.getJson(
-       requestUrl,
-       header: requestHeader,
-+      cancel: cancel,
+@@ -511,10 +651,21 @@ class DouyinSite implements LiveSite {
      );
  
      if (result is! Map) {
@@ -983,16 +436,7 @@ index 9c1fc82..e722a50 100644
    }
  
    /// 通过roomId获取直播间信息
-   /// - [roomId] 直播间ID
--  Future<Map> _getRoomDataByRoomId(String roomId) async {
-+  Future<Map> _getRoomDataByRoomId(String roomId, {CancelToken? cancel}) async {
-     var result = await HttpClient.instance.getJson(
-       'https://webcast.amemv.com/webcast/room/reflow/info/',
-+      cancel: cancel,
-       queryParameters: {
-         "type_id": 0,
-         "live_id": 1,
-@@ -538,20 +736,22 @@ class DouyinSite implements LiveSite {
+@@ -538,20 +689,22 @@ class DouyinSite implements LiveSite {
    @override
    Future<List<LivePlayQuality>> getPlayQualites({
      required LiveRoomDetail detail,
@@ -1018,7 +462,7 @@ index 9c1fc82..e722a50 100644
        }
  
        var options = pullData["options"];
-@@ -625,7 +825,30 @@ class DouyinSite implements LiveSite {
+@@ -625,7 +778,30 @@ class DouyinSite implements LiveSite {
  
      qualities.sort((a, b) => b.sort.compareTo(a.sort));
      _logDebug("获取到的画质列表: ${qualities.map((q) => q.quality).toList()}");
@@ -1050,7 +494,7 @@ index 9c1fc82..e722a50 100644
    }
  
    @override
-@@ -748,7 +971,7 @@ class DouyinSite implements LiveSite {
+@@ -748,7 +924,7 @@ class DouyinSite implements LiveSite {
  
    @override
    Future<bool> getLiveStatus({required String roomId}) async {
@@ -1061,10 +505,10 @@ index 9c1fc82..e722a50 100644
  
 diff --git a/simple_live_core/test/douyin_room_fallback_test.dart b/simple_live_core/test/douyin_room_fallback_test.dart
 new file mode 100644
-index 0000000..096d504
+index 0000000..464c302
 --- /dev/null
 +++ b/simple_live_core/test/douyin_room_fallback_test.dart
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,349 @@
 +import 'dart:convert';
 +
 +import 'package:dio/dio.dart';
@@ -1166,64 +610,6 @@ index 0000000..096d504
 +    expect(identical(details.first, details.last), isTrue);
 +    expect(requests, hasLength(1));
 +  });
-+
-+  test(
-+    'a follow timeout cancels its request without interrupting playback',
-+    () async {
-+      dio.interceptors.add(
-+        InterceptorsWrapper(
-+          onRequest: (options, handler) {
-+            requests.add(options);
-+            final token = options.cancelToken;
-+            if (token != null) {
-+              token.whenCancel.then(handler.reject);
-+              return;
-+            }
-+            handler.resolve(
-+              Response(
-+                requestOptions: options,
-+                data: {
-+                  'data': {
-+                    'data': [
-+                      {
-+                        'id_str': currentRoomId,
-+                        'status': 2,
-+                        'stream_url': stream,
-+                      },
-+                    ],
-+                  },
-+                },
-+              ),
-+            );
-+          },
-+        ),
-+      );
-+
-+      final follow = expectLater(
-+        site.getRoomDetail(
-+          roomId: webRid,
-+          refresh: true,
-+          timeout: const Duration(milliseconds: 250),
-+        ),
-+        throwsA(
-+          isA<CoreError>().having(
-+            (error) => error.message,
-+            'message',
-+            contains('超时'),
-+          ),
-+        ),
-+      );
-+      expect((await site.getRoomDetail(roomId: webRid)).status, isTrue);
-+      await follow;
-+      expect(requests, hasLength(2));
-+      expect(
-+        requests.where((request) => request.cancelToken?.isCancelled == true),
-+        hasLength(1),
-+      );
-+      expect((await site.getRoomDetail(roomId: webRid)).status, isTrue);
-+      expect(requests, hasLength(2));
-+    },
-+  );
 +
 +  test(
 +    'a web response without room details restores status and stream',

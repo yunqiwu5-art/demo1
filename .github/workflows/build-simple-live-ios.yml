@@ -50,21 +50,19 @@ jobs:
           dart analyze lib/src/douyin_site.dart test/douyin_room_fallback_test.dart
           dart test test/douyin_room_fallback_test.dart
 
-      - name: Verify follow page
+      - name: Build iOS release
         working-directory: source/simple_live_app
         run: |
           flutter pub get
-          flutter test test/follow_user_refresh_test.dart
-
-      - name: Build iOS release
-        working-directory: source/simple_live_app
-        run: flutter build ios --release --no-codesign --no-pub
+          flutter build ios --release --no-codesign
 
       - name: Verify and package IPA
         working-directory: source/simple_live_app/build/ios/iphoneos
         run: |
           version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Runner.app/Info.plist)
           test "$version" = '1.11.7'
+          build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Runner.app/Info.plist)
+          test "$build" = '11107'
           lipo Runner.app/Runner -verify_arch arm64
           mkdir -p Payload
           cp -R Runner.app Payload/
