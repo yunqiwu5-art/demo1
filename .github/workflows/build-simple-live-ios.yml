@@ -1,0 +1,76 @@
+name: Build Simple Live 1.11.7 iOS
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-simple-live-ios.yml'
+      - 'simple-live-1.11.7-douyin.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-15-intel
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: build-config
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
+          repository: xiaoyaocz/dart_simple_live
+          ref: bccd2ba2e77bc34b3e3a0897f1cb5e0b402afd2b
+          path: source
+          persist-credentials: false
+
+      - name: Apply Douyin fix
+        working-directory: source
+        run: git apply "$GITHUB_WORKSPACE/build-config/simple-live-1.11.7-douyin.patch"
+
+      - name: Select toolchain
+        run: xcodebuild -version
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: source/simple_live_app/.fvmrc
+          cache: true
+
+      - name: Verify Douyin room lookup
+        working-directory: source/simple_live_core
+        run: |
+          dart pub get
+          dart format lib/src/douyin_site.dart test/douyin_room_fallback_test.dart
+          dart analyze lib/src/douyin_site.dart test/douyin_room_fallback_test.dart
+          dart test test/douyin_room_fallback_test.dart
+
+      - name: Build iOS release
+        working-directory: source/simple_live_app
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Verify and package IPA
+        working-directory: source/simple_live_app/build/ios/iphoneos
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Runner.app/Info.plist)
+          test "$version" = '1.11.7'
+          build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Runner.app/Info.plist)
+          test "$build" = '11107'
+          lipo Runner.app/Runner -verify_arch arm64
+          mkdir -p Payload
+          cp -R Runner.app Payload/
+          zip -qry Simple-Live-1.11.7-Douyin-Fix-unsigned.ipa Payload
+          unzip -tq Simple-Live-1.11.7-Douyin-Fix-unsigned.ipa
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Simple-Live-1.11.7-Douyin-Fix
+          path: source/simple_live_app/build/ios/iphoneos/Simple-Live-1.11.7-Douyin-Fix-unsigned.ipa
+          if-no-files-found: error
